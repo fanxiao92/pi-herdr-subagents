@@ -1,0 +1,17 @@
+# Node dependencies and local build/test output
+node_modules/
+coverage/
+.nyc_output/
+*.log
+*.tgz
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+.npmrc
+.pi/
+
+# OS metadata
+.DS_Store
+Thumbs.db

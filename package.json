@@ -1,0 +1,13 @@
+{
+  "name": "pi-herdr-subagents",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Keep Herdr working while Pi children run and show bounded, read-only progress panes.",
+  "keywords": ["pi-package", "pi-extension", "herdr", "pi-subagents"],
+  "type": "module",
+  "engines": { "node": ">=22.14" },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" },
+  "pi": { "extensions": ["./src/index.js"] },
+  "files": ["src", "README.md"],
+  "scripts": { "test": "node --test" }
+}
