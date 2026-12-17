@@ -56,6 +56,11 @@ export default function herdrSubagents(pi) {
     status.parent(true);
   });
   pi.on('agent_settled', (_, ctx) => { if (ctx.isIdle()) status.parent(false); });
+  // Manual compaction has no agent_start; automatic compaction may precede it.
+  // Pi can still be non-idle inside session_compact and session_compact_failed.
+  pi.on('session_before_compact', () => status.compact(true));
+  pi.on('session_compact', () => status.compact(false));
+  pi.on('session_compact_failed', () => status.compact(false));
   pi.on('ui_prompt_start', () => status.prompt(true));
   pi.on('ui_prompt_end', () => status.prompt(false));
   pi.registerCommand('herdr-subagents', {

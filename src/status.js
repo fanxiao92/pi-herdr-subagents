@@ -1,9 +1,9 @@
 // A busy event is a balanced hold, not a job count. A label change releases
 // and re-acquires it synchronously. Never publish idle between those events.
 export function lifecycle(report, graceMs) {
-  let parent = false, prompt = false, busy = 0, blocked = 0;
+  let parent = false, compacting = false, prompt = false, busy = 0, blocked = 0;
   let ready = false, closed = false, last, timer;
-  const desired = () => prompt || blocked ? 'blocked' : parent || busy ? 'working' : 'idle';
+  const desired = () => prompt || blocked ? 'blocked' : parent || compacting || busy ? 'working' : 'idle';
   function update(force = false) {
     if (!ready || closed) return;
     const next = desired();
@@ -23,6 +23,7 @@ export function lifecycle(report, graceMs) {
   return {
     start(active) { ready = true; parent = active; update(true); },
     parent(active) { parent = active; update(); },
+    compact(active) { compacting = active; update(); },
     prompt(active) { prompt = active; update(); },
     hold(kind, active) {
       if (typeof active !== 'boolean' || closed) return;

@@ -78,7 +78,7 @@ try {
   const events = createEventBus();
   const loaded = await loadExtensions([resolve('src/index.js')], process.cwd(), events);
   assert.deepEqual(loaded.errors, []);
-  const ext = loaded.extensions[0];
+  let ext = loaded.extensions[0];
   assert.ok(ext.commands.has('herdr-subagents'));
   const sessionId = randomUUID();
   const ctx = { mode: 'tui', hasUI: true, cwd: process.cwd(), isIdle: () => true,
@@ -142,8 +142,65 @@ try {
   assert.equal(retired.focused_pane_id, initial.focused_pane_id);
   const final = await until('idle', get, p => ['idle', 'done'].includes(p.agent_status));
   assert.equal(final.terminal_id, root.terminal_id);
-  assert.deepEqual(warnings, []);
   console.log('Blocked -> working -> idle; viewer reclaimed, original terminal intact.');
+
+  // Start from the v8 ID binding. Reproduce the broken v0.1.0 reload: both
+  // RPCs succeed, but Herdr 0.9 keeps the original session idle and suppresses
+  // subsequent reports. Only read-back of the effective pane state counts.
+  await close();
+  assert.equal(final.agent_session.kind, 'id');
+  assert.equal(final.agent_session.value, sessionId);
+  const file = join(agentDir, `sample_${sessionId}.jsonl`);
+  const wrong = { pane_id, agent: 'pi', source: 'herdr:pi', agent_session_path: file };
+  let seq = Date.now() * 1000;
+  await call('pane.report_agent_session', { ...wrong, seq: ++seq, session_start_source: 'reload' });
+  await call('pane.report_agent', { ...wrong, seq: ++seq, state: 'working' });
+  const stuck = await get();
+  assert.equal(stuck.agent_session.kind, 'id');
+  assert.ok(['idle', 'done'].includes(stuck.agent_status));
+  console.log('Reproduced stale idle after ID -> path on reload.');
+
+  process.env.PI_HERDR_MAX_PANES = '0';
+  ctx.sessionManager.getSessionFile = () => file;
+  const reload = async reason => {
+    const fresh = await loadExtensions([resolve('src/index.js')], process.cwd(), events);
+    assert.deepEqual(fresh.errors, []);
+    ext = fresh.extensions[0];
+    await emit('session_start', { reason });
+  };
+  await reload('reload');
+  await emit('agent_start');
+  const recovered = await until('working after legacy reload', get, p => p.agent_status === 'working');
+  assert.deepEqual(recovered.agent_session, final.agent_session);
+  await emit('agent_settled');
+  const idle = p => ['idle', 'done'].includes(p.agent_status);
+  await until('idle after recovery', get, idle);
+  console.log('Recovered the legacy ID binding without replacing the Pi process.');
+
+  for (const [reason, end, aborted] of [['manual', 'session_compact', false],
+    ['manual', 'session_compact_failed', true], ['threshold', 'session_compact_failed', false]]) {
+    ctx.isIdle = () => false;
+    await emit('session_before_compact', { reason });
+    await until('compaction working', get, p => p.agent_status === 'working');
+    await emit(end, { reason, aborted });
+    ctx.isIdle = () => true;
+    await until('compaction released', get, idle);
+  }
+  console.log('Manual completion, cancellation and automatic compaction failure released working.');
+  await close();
+  await reload('resume');
+  await until('resumed path binding', get, p => p.agent_session?.kind === 'path' && idle(p));
+  await close();
+  await reload('reload');
+  await emit('agent_start');
+  const byPath = await until('working after path reload', get, p => p.agent_status === 'working');
+  assert.equal(byPath.agent_session.kind, 'path');
+  assert.equal(byPath.agent_session.value, file);
+  assert.equal(byPath.terminal_id, root.terminal_id);
+  await emit('agent_settled');
+  await until('final idle', get, idle);
+  assert.deepEqual(warnings, []);
+  console.log('Path-bound reload also retained its original identity.');
 } finally {
   try { await close?.(); bridge?.dispose(); rpc?.dispose(); }
   finally {

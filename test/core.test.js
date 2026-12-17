@@ -59,6 +59,33 @@ test('blocked outranks working, native prompt and external holds clear independe
   assert.deepEqual(log, ['working', 'blocked', 'working']);
 });
 
+test('compaction alone keeps working, without clearing a prompt, a run or a child', t => {
+  const { s, log, tick } = state(t);
+  s.start(false); tick(1500);
+  s.compact(true); tick(3000);
+  assert.deepEqual(log, ['idle', 'working']);
+  s.prompt(true); s.compact(false); tick(2000);
+  assert.equal(log.at(-1), 'blocked');
+  s.prompt(false); tick(1500);
+  s.parent(true); s.compact(true); s.compact(false); tick(2000);
+  assert.equal(log.at(-1), 'working');
+  s.compact(true); s.parent(false); tick(2000);
+  assert.equal(log.at(-1), 'working');
+  s.hold('busy', true); s.compact(false); tick(2000);
+  assert.equal(log.at(-1), 'working');
+  s.hold('busy', false); tick(1500);
+  assert.deepEqual(log, ['idle', 'working', 'blocked', 'idle', 'working', 'idle']);
+});
+
+test('a new compaction or agent start cancels the pending idle transition', t => {
+  const { s, log, tick } = state(t);
+  s.start(false); s.compact(true); s.compact(false); tick(1499);
+  s.compact(true); tick(1500); s.compact(false); s.parent(true); tick(1500);
+  assert.deepEqual(log, ['working']);
+  s.parent(false); tick(1500);
+  assert.deepEqual(log, ['working', 'idle']);
+});
+
 test('Windows pipe name accepts bare and prefixed endpoints', () => {
   const pipe = String.raw`\\.\pipe\herdr-test`;
   assert.equal(endpoint('herdr-test', 'win32'), pipe);
@@ -90,15 +117,69 @@ test('reporter orders session before state, coalesces concurrent changes and res
     sent.push({ method, ...params });
     if (sent.length === 2) throw new Error('mock failure');
   }, 'w1:p1', e => errors.push(e));
-  output.bind({ getSessionFile: () => undefined, getSessionId: () => 'session' }, 'reload');
+  output.bind({ getSessionFile: () => undefined, getSessionId: () => 'session' }, 'startup');
   output.report('idle'); output.report('working'); await flush();
   output.report('working'); await flush();
   await output.dispose();
   assert.deepEqual(sent.map(x => x.state), [undefined, 'working', 'working']);
   assert.equal(sent[0].method, 'pane.report_agent_session');
-  assert.equal(sent[0].session_start_source, 'reload');
+  assert.equal(sent[0].session_start_source, 'startup');
   assert.ok(sent.every((x, i) => x.source === 'herdr:pi' && x.agent_session_id === 'session' && (!i || sent[i-1].seq < x.seq)));
   assert.equal(errors.length, 1);
+});
+
+const sessionFile = join(tmpdir(), 'pi session.jsonl');
+const manager = { getSessionId: () => 'current', getSessionFile: () => sessionFile };
+
+for (const kind of ['id', 'path']) {
+  test(`reload keeps the matching ${kind} anchor through agent_start and later reports`, async () => {
+    const sent = [], errors = [];
+    let reads = 0;
+    const value = kind === 'id' ? 'current' : sessionFile;
+    const ref = { source: 'herdr:pi', agent: 'pi', kind, value };
+    const out = reporter(async (method, params) => {
+      if (method === 'pane.get') {
+        reads++;
+        return { pane: { pane_id: params.pane_id, agent: 'pi', agent_session: ref } };
+      }
+      sent.push({ method, ...params });
+    }, 'w1:p1', e => errors.push(e));
+    out.bind(manager, 'reload'); out.report('working');
+    await flush();
+    out.bind(manager); out.report('idle'); await flush();
+    await out.dispose();
+    assert.equal(reads, 1);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sent.map(r => r.state), [undefined, 'working', 'idle']);
+    assert.equal(sent[0].session_start_source, 'startup');
+    assert.ok(sent.every(r => r[`agent_session_${kind}`] === value &&
+      !(`agent_session_${kind === 'id' ? 'path' : 'id'}` in r)));
+  });
+}
+
+test('reload never adopts another session or sends a conflicting state', async () => {
+  const sent = [], errors = [];
+  const out = reporter(async (method, params) => {
+    if (method === 'pane.get') return { pane: { pane_id: params.pane_id, agent: 'pi',
+      agent_session: { source: 'herdr:pi', agent: 'pi', kind: 'id', value: 'other' } } };
+    sent.push(method);
+  }, 'w1:p1', e => errors.push(e));
+  out.bind(manager, 'reload'); out.report('working'); await flush();
+  await out.dispose();
+  assert.deepEqual(sent, []);
+  assert.ok(errors.length);
+});
+
+test('new, resume and fork keep their replacement reason and do not inherit the old pane', async () => {
+  for (const reason of ['new', 'resume', 'fork']) {
+    const sent = [];
+    const out = reporter(async (method, params) => { sent.push({ method, ...params }); }, 'w1:p1', assert.fail);
+    out.bind(manager, reason); out.report('working'); await flush();
+    await out.dispose();
+    assert.deepEqual(sent.map(r => r.method), ['pane.report_agent_session', 'pane.report_agent']);
+    assert.equal(sent[0].session_start_source, reason);
+    assert.ok(sent.every(r => r.agent_session_path === sessionFile));
+  }
 });
 
 const snapshot = (...runs) => ({ kind: 'pi-subagents.async-status-snapshot', version: 1, runs });
