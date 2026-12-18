@@ -251,6 +251,101 @@ function poolFixture(t, options = {}) {
   return { views, pool, tick, replace: states => pool.replace(new Map(Object.entries(states).map(([k, state]) => [k, frame(job(k, { state }))]))) };
 }
 
+const launching = { state: 'launching' };
+const attached = { state: 'attached', workspaceId: 'w1', tabId: 'w1:t2', paneId: 'w1:p2', terminalId: 'term_ab' };
+
+function tabFixture(t, options) {
+  const { pool, views, tick } = poolFixture(t, options);
+  const events = bus(), hooks = bus(), rpc = 'subagents:rpc:v1:';
+  let request;
+  events.on(rpc + 'request', req => { request = req; });
+  const watch = observe({ events, on: hooks.on }, pool, assert.fail);
+  t.after(() => { watch.dispose(); pool.dispose(); });
+  function reply(data) {
+    const req = request;
+    request = undefined;
+    events.emit(rpc + 'reply:' + req.requestId, { ...req, success: true, data: { asyncSnapshot: data } });
+  }
+  return { events, hooks, views, tick, reply };
+}
+
+test('foreground native Tab never opens a viewer, even on replay after completion', async t => {
+  const { events, hooks, views } = tabFixture(t);
+  const emit = (id, status, herdrTab) => events.emit('task:subagent:lifecycle', { mode: 'foreground', id, agent: 'worker', status, herdrTab });
+  emit('native', 'started', launching);
+  hooks.emit('tool_execution_update', { toolName: 'subagent', partialResult: { details: { runId: 'native', progress: [{ currentTool: 'read' }] } } });
+  emit('native', 'completed', attached);
+  emit('native', 'started');
+  await flush();
+  assert.equal(views.length, 0);
+  emit('ordinary', 'started');
+  await flush();
+  assert.equal(views.length, 1);
+  assert.equal(views[0].sent[0].agent, 'worker');
+});
+
+test('async-started reserves only its run while an older status request is in flight', async t => {
+  const { events, views, tick, reply } = tabFixture(t);
+  tick(60);
+  events.emit('subagent:async-started', { id: 'a', mode: 'single', herdrTab: launching });
+  reply(snapshot(job('a')));
+  tick(60);
+  reply(snapshot(job('a'), job('other', { kind: 'workflow', children: [job('a', { kind: 'step', agent: 'ordinary' })] })));
+  await flush();
+  assert.deepEqual(views.map(v => v.sent[0].agent), ['ordinary']);
+});
+
+test('reload learns native Tabs from status and ignores subsequent unmarked replay, not other runs', async t => {
+  const { events, views, tick, reply } = tabFixture(t, { limit: 6 });
+  tick(60);
+  reply(snapshot(
+    job('a', { herdrTab: launching }),
+    job('b', { herdrTab: attached, children: [job('self', { kind: 'step' })] }),
+    job('c', { agent: 'ordinary' }),
+    job('d', { agent: 'unknown', herdrTab: { state: 'other' } }),
+    job('e', { agent: 'incomplete', herdrTab: { state: 'attached' } }),
+  ));
+  await flush();
+  events.emit('subagent:jobs-changed');
+  tick(60);
+  reply({ ...snapshot(job('a'), job('b')), omitted: { runs: 1 } });
+  await flush();
+  assert.deepEqual(views.map(v => v.sent[0].agent), ['ordinary', 'unknown', 'incomplete']);
+});
+
+test('a native run with a nested child suppresses its self-step but not the child', async t => {
+  const { views, tick, reply } = tabFixture(t);
+  tick(60);
+  reply(snapshot(job('parent', { herdrTab: attached, children: [
+    job('self', { kind: 'step' }), job('child', { agent: 'ordinary child' }),
+  ] })));
+  await flush();
+  assert.deepEqual(views.map(v => v.sent[0].agent), ['ordinary child']);
+});
+
+test('late native placement releases a waiting viewer slot even with a truncated status', async t => {
+  const { events, views, tick, reply } = tabFixture(t, { limit: 1 });
+  const siblings = [job('self', { kind: 'step' }), job('child', { agent: 'ordinary child' })];
+  tick(60);
+  reply(snapshot(job('first'), job('a', { children: siblings })));
+  await flush();
+  events.emit('subagent:async-started', { id: 'a', herdrTab: attached });
+  tick(60);
+  reply({ ...snapshot(job('first', { state: 'complete' })), omitted: { runs: 1 } });
+  tick(100); views[0].exit(); await flush();
+  assert.equal(views[1].sent[0].agent, 'ordinary child');
+});
+
+test('a step with its own run ID does not inherit the parent Tab', async t => {
+  const { views, tick, reply } = tabFixture(t);
+  tick(60);
+  reply(snapshot(job('native', { herdrTab: launching, children: [
+    job('step', { kind: 'step', runId: 'other', agent: 'ordinary' }),
+  ] })));
+  await flush();
+  assert.deepEqual(views.map(v => v.sent[0].agent), ['ordinary']);
+});
+
 test('cap includes closing viewers; queue fills only on acknowledged exit', async t => {
   const { views, pool, tick, replace } = poolFixture(t);
   replace({ a: 'running', b: 'running', c: 'running', d: 'queued' }); await flush();
