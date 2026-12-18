@@ -28,6 +28,7 @@ export function lifecycle(report, graceMs) {
     // Not a balanced event: a late release from another source must not clear this hold.
     get manual() { return manual; },
     takeover() { manual = true; update(); },
+    handback() { manual = false; update(); },
     hold(kind, active) {
       if (typeof active !== 'boolean' || closed) return;
       const delta = active ? 1 : -1;

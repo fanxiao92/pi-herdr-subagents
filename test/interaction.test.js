@@ -79,6 +79,213 @@ async function open(t, { report = false, limit = '0', bridge = true, reason = 's
   };
 }
 
+// Stand in only for the external pi-subagents event contract. The real runner
+// must separately prove that the result reaches the parent exactly once.
+function native(host, reply) {
+  host.events.on('pi-subagents:herdr-control:v1', request => {
+    if (request.sessionId !== host.ctx.sessionManager.getSessionId()) return;
+    request.respond(Promise.resolve(reply(request.action)));
+  });
+}
+
+const held = { ok: true, state: 'manual', runId: 'job-1', requestId: 'req-1' };
+const returned = { ...held, state: 'automatic' };
+
+test('parent status shows only its current native run/request pairs, never control from a viewer hint', windows, async t => {
+  const parent = await open(t, { bridge: false });
+  let first = { ...held, paneId: 'w1:pA', requestState: 'accepted' };
+  native(parent, action => action === 'status' && { ok: true, runs: [first,
+    { runId: 'job-2', requestId: 'req-2', paneId: 'w1:p3', state: 'automatic', requestState: 'settled' },
+  ] });
+  parent.events.emit('subagent:async-started', { id: 'unrelated', herdrTab: { state: 'attached' } });
+  const label = await parent.command('status');
+  assert.match(label, /w1:pA.*job-1.*req-1.*人工接管.*accepted/);
+  assert.match(label, /w1:p3.*job-2.*req-2.*已交还.*settled/);
+  assert.doesNotMatch(label, /unrelated/);
+  first = { ...first, requestId: 'req-3', requestState: 'submitted' };
+  const newer = await parent.command('');
+  assert.match(newer, /job-1.*req-3.*submitted/);
+  assert.doesNotMatch(newer, /req-1/);
+  assert.equal(await parent.input('extension'), 'continue');
+});
+
+test('an older status query cannot replace the parent’s latest request with a historical result', windows, async t => {
+  const parent = await open(t, { bridge: false });
+  const old = Promise.withResolvers();
+  const view = requestId => ({ ok: true, runs: [{ ...held, paneId: 'w1:p2', requestId, requestState: 'accepted' }] });
+  let next = old.promise;
+  native(parent, () => next);
+  const reading = parent.command('status');
+  next = view('latest');
+  assert.match(await parent.command('status'), /latest/);
+  old.resolve(view('historical'));
+  assert.match(await reading, /latest/);
+});
+
+test('explicit takeover reaches the native child and only verified handback allows automatic input again', windows, async t => {
+  const child = await open(t);
+  let manual = false;
+  native(child, action => {
+    if (action === 'takeover') manual = true;
+    if (action === 'handback') manual = false;
+    return manual ? held : returned;
+  });
+  assert.match(await child.command('takeover'), /原生已确认.*job-1.*req-1/);
+  assert.equal(await child.input('extension'), 'handled');
+  assert.match(await child.command('handback'), /已交还.*job-1.*req-1/);
+  assert.equal(await child.input('extension'), 'continue');
+});
+
+test('a new interactive input during handback invalidates even a late native success', windows, async t => {
+  const child = await open(t);
+  const sent = Promise.withResolvers(), reply = Promise.withResolvers();
+  native(child, action => {
+    if (action !== 'handback') return held;
+    sent.resolve();
+    return reply.promise;
+  });
+  await child.input('interactive');
+  const returning = child.command('handback');
+  await sent.promise;
+  assert.equal(await child.input('interactive'), 'continue');
+  reply.resolve(returned);
+  assert.match(await returning, /未交还.*变化/);
+  assert.equal(await child.input('extension'), 'handled');
+  assert.match(await child.command('status'), /旧结果不可验收/);
+});
+
+test('a native changed refusal for racing input allows a later explicit handback of the new request only', windows, async t => {
+  const child = await open(t);
+  const latest = { ...held, requestId: 'req-2' };
+  let current = held;
+  native(child, async action => {
+    if (action === 'status') return current;
+    if (current === latest) return { ...latest, state: 'automatic' };
+    await child.input('interactive');
+    current = latest;
+    return { ...latest, ok: false, reason: 'changed' };
+  });
+  await child.input('interactive');
+  assert.match(await child.command('handback'), /未交还.*变化/);
+  assert.equal(await child.input('extension'), 'handled');
+  assert.match(await child.command('handback'), /已交还.*req-2/);
+});
+
+test('session or queue changes during the status read prevent the handback request', windows, async t => {
+  for (const change of [ctx => { ctx.sessionManager.getSessionId = () => 'different'; },
+    ctx => { ctx.hasPendingMessages = () => true; }, ctx => { ctx.ui.getEditorText = () => 'draft'; }]) {
+    const child = await open(t);
+    let released = false;
+    native(child, action => {
+      if (action === 'status') { change(child.ctx); return held; }
+      released = true;
+      return returned;
+    });
+    await child.input('interactive');
+    assert.match(await child.command('handback'), /未交还.*(子会话|待处理输入|草稿)/);
+    assert.equal(released, false);
+    assert.equal(await child.input('extension'), 'handled');
+  }
+});
+
+test('a concurrent handback cannot submit or release the same request twice', windows, async t => {
+  const child = await open(t);
+  const sent = Promise.withResolvers(), reply = Promise.withResolvers();
+  native(child, action => {
+    if (action === 'status') return held;
+    if (action !== 'handback') return { ok: false };
+    if (sent.done) return returned;
+    sent.done = true;
+    sent.resolve();
+    return reply.promise;
+  });
+  await child.input('interactive');
+  const first = child.command('handback');
+  await sent.promise;
+  assert.match(await child.command('handback'), /交还.*核验中/);
+  assert.equal(await child.input('extension'), 'handled');
+  reply.resolve(returned);
+  assert.match(await first, /已交还/);
+  assert.match(await child.command('handback'), /没有人工接管/);
+  assert.equal(await child.input('extension'), 'continue');
+});
+
+test('conflicting native owners or a non-protocol status reply cannot authorize handback', windows, async t => {
+  for (const conflict of [true, false]) {
+    const child = await open(t);
+    if (conflict) native(child, () => ({ ok: false, reason: 'session' }));
+    child.events.on('pi-subagents:herdr-control:v1', ({ action, respond }) => {
+      const answer = action === 'status' ? held : returned;
+      respond(conflict ? Promise.resolve(answer) : answer);
+    });
+    await child.input('interactive');
+    assert.match(await child.command('handback'), /未交还/);
+    assert.equal(await child.input('extension'), 'handled');
+  }
+});
+
+test('an uncertain takeover stays protected without a second mutation', windows, async t => {
+  const child = await open(t);
+  let submissions = 0;
+  native(child, action => {
+    if (action === 'status') return held;
+    if (++submissions > 1) return action === 'takeover' ? held : returned;
+    return Promise.reject(new Error('private transport details'));
+  });
+  assert.match(await child.command('takeover'), /原生未确认/);
+  assert.match(await child.command('takeover'), /待核.*不会重发/);
+  assert.match(await child.command('handback'), /未交还/);
+  assert.equal(submissions, 1);
+  assert.equal(await child.input('extension'), 'handled');
+});
+
+test('unknown delivery or an unmatched handback reply is never retried', windows, async t => {
+  for (const answer of [
+    () => ({ ...held, ok: false, reason: 'delivery-unknown' }),
+    () => Promise.reject(new Error('private transport details')),
+    () => ({ ...returned, runId: 'other' }), () => ({ ...returned, requestId: 'old' }),
+  ]) {
+    const child = await open(t);
+    let submissions = 0;
+    native(child, action => action === 'status' ? held : ++submissions === 1 ? answer() : returned);
+    await child.input('interactive');
+    await child.command('handback');
+    assert.match(await child.command('handback'), /未交还.*待核.*不.*重发/);
+    assert.equal(submissions, 1);
+    assert.equal(await child.input('extension'), 'handled');
+  }
+});
+
+test('a known hold cannot be handed back under another run or the pre-input request', windows, async t => {
+  const child = await open(t);
+  let current = held;
+  native(child, action => action === 'handback' ? { ...current, state: 'automatic' } : current);
+  await child.command('takeover');
+  current = { ...held, runId: 'foreign' };
+  assert.match(await child.command('handback'), /未交还.*归属/);
+  await child.input('interactive');
+  current = held;
+  assert.match(await child.command('handback'), /未交还.*轮次/);
+  assert.equal(await child.input('extension'), 'handled');
+  current = { ...held, requestId: 'new-request' };
+  assert.match(await child.command('handback'), /已交还.*new-request/);
+});
+
+test('native queue, receipt, result and identity refusals explain the hold until a verified handback', windows, async t => {
+  const child = await open(t);
+  let reason;
+  native(child, action => action === 'status' ? held : reason ? { ...held, ok: false, reason } : returned);
+  await child.input('interactive');
+  for (const [code, detail] of [['queue', '队列'], ['result', '结果'], ['receipt', '回执'], ['identity', '身份']]) {
+    reason = code;
+    assert.match(await child.command('handback'), new RegExp(`未交还.*${detail}`));
+    assert.equal(await child.input('extension'), 'handled');
+  }
+  reason = undefined;
+  assert.match(await child.command('handback'), /已交还/);
+  assert.equal(await child.input('extension'), 'continue');
+});
+
 test('explicit takeover blocks a late extension prompt in this child only', windows, async t => {
   const child = await open(t), sibling = await open(t);
   assert.equal(await child.input('extension'), 'continue');
@@ -131,6 +338,14 @@ test('handback checks current activity, pending messages and unsent work each ti
   assert.match(await child.command('handback'), /未交还.*草稿/);
   child.ctx.ui.getEditorText = () => '';
   assert.match(await child.command('handback'), /未交还.*原生.*队列/);
+  assert.equal(await child.input('extension'), 'handled');
+});
+
+test('native session rejection is visible even if the local session still looks current', windows, async t => {
+  const child = await open(t);
+  native(child, () => ({ ok: false, state: 'unknown', reason: 'session' }));
+  await child.input('interactive');
+  assert.match(await child.command('handback'), /未交还.*原生.*子会话/);
   assert.equal(await child.input('extension'), 'handled');
 });
 
