@@ -1,9 +1,9 @@
 // A busy event is a balanced hold, not a job count. A label change releases
 // and re-acquires it synchronously. Never publish idle between those events.
 export function lifecycle(report, graceMs) {
-  let parent = false, compacting = false, prompt = false, busy = 0, blocked = 0;
+  let parent = false, compacting = false, prompt = false, manual = false, busy = 0, blocked = 0;
   let ready = false, closed = false, last, timer;
-  const desired = () => prompt || blocked ? 'blocked' : parent || compacting || busy ? 'working' : 'idle';
+  const desired = () => manual || prompt || blocked ? 'blocked' : parent || compacting || busy ? 'working' : 'idle';
   function update(force = false) {
     if (!ready || closed) return;
     const next = desired();
@@ -25,6 +25,9 @@ export function lifecycle(report, graceMs) {
     parent(active) { parent = active; update(); },
     compact(active) { compacting = active; update(); },
     prompt(active) { prompt = active; update(); },
+    // Not a balanced event: a late release from another source must not clear this hold.
+    get manual() { return manual; },
+    takeover() { manual = true; update(); },
     hold(kind, active) {
       if (typeof active !== 'boolean' || closed) return;
       const delta = active ? 1 : -1;
@@ -33,7 +36,7 @@ export function lifecycle(report, graceMs) {
       update();
     },
     sync() { update(true); },
-    describe() { return `${desired()}${timer ? ' (缓冲中)' : ''} · busy ${busy} · blocked ${blocked + Number(prompt)}`; },
+    describe() { return `${desired()}${timer ? ' (缓冲中)' : ''} · busy ${busy} · blocked ${blocked + Number(prompt) + Number(manual)}`; },
     dispose() { closed = true; clearTimeout(timer); },
   };
 }

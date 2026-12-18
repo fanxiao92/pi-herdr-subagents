@@ -76,9 +76,17 @@ pi list
 - `/herdr-subagents sync`：重新上报当前状态并读取最新异步任务快照。不会重启或停止子任务。
 - `/herdr-subagents clear`：回收保留的失败窗口，不清除任务或历史记录。
 
+## Windows 原生子 Tab：接管保护（尚不支持安全交还）
+
+仅适用于已显式启用本机 Herdr 执行、且**真实子 Pi 也加载了本扩展**的环境。只给父 Pi 传 `-e` 不保证子 Pi 会加载。未启用原生 Tab 时仍按原有方式观察。
+
+- 切到子 Tab 查看不会接管。在子 Pi 执行 `/herdr-subagents takeover` 或直接提交交互输入会进入人工接管；失焦、旧完成通知、`sync` 和 `clear` 都不解除接管。用户仍可直接输入。
+- 接管时子 Pi 请求上报 `blocked`，Herdr TUI 0.9.5 在此状态下拒绝 `agent.prompt`。父 Pi 的 `/herdr-subagents status` 可显示当前工作区的人工接管提示，**不证明父子归属**。状态上报关闭或失败时不能依赖终端拦截。Pi 输入钩子仅能拦截之后到达的非交互提示，不能撤回已进入原生队列的操作，也不能防止原始按键写入。
+- 在子 Pi 执行 `/herdr-subagents handback` 检查当前子会话、活动、队列和草稿。**原生 `pi-subagents` `8d473c11` 无法证明完整的交还条件，因此保留现场，不恢复自动输入，不自动验收或关窗。** 该版本中，首轮结束前追加的答案可能沿用原请求，结束后追加又没有新回执。请留在子 Tab 核对原任务和追加工作，不按旧结果验收、重派或清理。重载或切换会话也不是交还。
+
 ## 机制和边界
 
-- 仅在 Herdr 的 Pi 根 TUI 生效，跳过 RPC、print、JSON 和被标记为子进程的运行器。`ui_prompt_*` / `herdr:blocked` 优先，其次是主代理活动、上下文压缩或 `herdr:busy`，最后才是空闲。压缩成功、取消或失败时只释放压缩信号，不影响仍在运行的任务。状态依赖 pi-subagents 成对发送信号；防抖时间不是主代理一定会再醒来的保证。此包不拦截其他扩展或系统自己的通知。
+- 观察分屏仅在 Herdr 的 Pi 根 TUI 生效，跳过 RPC、print、JSON 和被标记为子进程的运行器。`ui_prompt_*` / `herdr:blocked` 优先，其次是主代理活动、上下文压缩或 `herdr:busy`，最后才是空闲。压缩成功、取消或失败时只释放压缩信号，不影响仍在运行的任务。状态依赖 pi-subagents 成对发送信号；防抖时间不是主代理一定会再醒来的保证。此包不拦截其他扩展或系统自己的通知。
 - 异步进度通过 `subagents:rpc:v1:request` 的只读 `status` 和任务变化事件更新，前台单任务通过 `task:subagent:lifecycle` 和工具进度事件更新。不为排队任务或工作流协调器额外开窗。只显示可用的名称、工具、计数、时间和最近进度，不等于完整转录；详情用 `/subagents-fleet`。
 - 当原生 pi-subagents 在前台生命周期、`subagent:async-started` 或 RPC v1 任务快照中报告 `herdrTab` 正在启动（`launching`）或已附着（`attached`）时，不为同一运行另开观察分屏。重载后通过异步快照重新识别。该记录只用于显示去重，不授权向原生 Tab 输入或关闭它；未报告原生 Tab 的任务仍按原规则观察。
 - 观察器使用本机命名管道或 Unix socket，不上传数据。不会把任务原文、工具参数或会话文件作为命令传入。但名称和进度来自子任务，可能含敏感内容，分享屏幕前请留意。和其他 Pi 扩展一样，仅在信任的本机环境运行。
@@ -87,7 +95,7 @@ pi list
 
 ## 测试
 
-`npm test` 使用 Node 内置测试器，不要求运行 Herdr 或调用模型。
+`npm test` 使用 Node 内置测试器，不要求运行 Herdr 或调用模型。`test/interaction.test.js` 通过 Pi 命令与输入事件模拟交错情况，需 Windows 和支持 `module.registerHooks` 的 Node；不代替真实委派验收。
 
 `checks/herdr.js` 是可选的 Windows 集成测试，需在 Herdr 终端的包根目录执行。以下为 Pi 1.10.0 默认托管安装路径，其他安装需调整。测试会创建唯一命名的临时 Herdr 会话和隔离 Pi 目录，启动离线 Pi TUI，结束后清理自己创建的会话；不修改用户配置。仅测试代码依赖指定版本的内部模块路径。
 
