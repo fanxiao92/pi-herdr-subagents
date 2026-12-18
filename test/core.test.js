@@ -111,6 +111,40 @@ test('socket validates response ID and errors, handles fragmented JSON', async t
   for (const method of ['wrong', 'bad']) await assert.rejects(call(method, {}), /rejected/);
 });
 
+test('Herdr event stream accepts only a matching acknowledgement and stops on disconnect or disposal', async t => {
+  const address = process.platform === 'win32' ? endpoint(randomUUID()) : join(tmpdir(), `pi-${randomUUID()}`);
+  const filters = [{ type: 'pane.moved' }];
+  const event = { event: 'pane.moved', data: { previous_pane_id: 'w1:p2' } };
+  const server = createServer(socket => {
+    socket.on('error', () => {});
+    socket.once('data', chunk => {
+      const { id, method, params } = JSON.parse(chunk);
+      assert.equal(method, 'events.subscribe');
+      assert.deepEqual(params.subscriptions, filters);
+      const ack = JSON.stringify({ id: mode === 'wrong' ? 'other' : id, result: { type: 'subscription_started' } });
+      socket.write(ack.slice(0, 10));
+      socket.write(ack.slice(10) + '\n' + JSON.stringify(event) + '\n');
+      if (mode !== 'dispose') socket.end();
+    });
+  });
+  let mode;
+  server.listen(address); await once(server, 'listening');
+  t.after(() => server.close());
+  const call = client(address);
+  for (mode of ['wrong', 'lost', 'dispose']) {
+    const log = [];
+    const done = Promise.withResolvers();
+    const stop = call.subscribe(filters, {
+      ready() { log.push('ready'); },
+      event(value) { log.push(value); if (mode === 'dispose') { stop(); done.resolve(); } },
+      lost() { log.push('lost'); done.resolve(); },
+    });
+    await done.promise;
+    await flush();
+    assert.deepEqual(log, mode === 'wrong' ? ['lost'] : mode === 'lost' ? ['ready', event, 'lost'] : ['ready', event]);
+  }
+});
+
 test('reporter orders session before state, coalesces concurrent changes and resyncs', async () => {
   const sent = [], errors = [];
   const output = reporter(async (method, params) => {
@@ -228,6 +262,27 @@ test('RPC coalescing ignores stale response, honours completion, unsubscribes on
   assert.deepEqual(events.names(), []); assert.deepEqual(hooks.names(), []);
 });
 
+test('new or forked parent in the same pane cannot consume the previous observer’s pending status', t => {
+  const tick = clock(t), events = bus(), hooks = bus(), requests = [], views = [];
+  const rpc = 'subagents:rpc:v1:';
+  events.on(rpc + 'request', req => requests.push(req));
+  for (const replacement of ['new', 'fork']) {
+    let session = 'original';
+    const host = { sessionManager: { getSessionId: () => session } };
+    const watch = observe({ events, on: hooks.on }, { replace: rows => views.push(rows) }, assert.fail, host);
+    tick(60);
+    const req = requests.at(-1);
+    session = replacement;
+    events.emit(rpc + 'reply:' + req.requestId, { ...req, success: true, data: { asyncSnapshot: snapshot(job('prior')) } });
+    events.emit('task:subagent:lifecycle', { id: 'late', mode: 'foreground', status: 'started' });
+    events.emit('subagents:rpc:v1:ready');
+    tick(60);
+    watch.dispose();
+  }
+  assert.equal(views.length, 0);
+  assert.equal(requests.length, 2);
+});
+
 test('foreground lifecycle tracks tool progress and success without task text', t => {
   clock(t);
   const events = bus(), hooks = bus();
@@ -254,12 +309,12 @@ function poolFixture(t, options = {}) {
 const launching = { state: 'launching' };
 const attached = { state: 'attached', workspaceId: 'w1', tabId: 'w1:t2', paneId: 'w1:p2', terminalId: 'term_ab' };
 
-function tabFixture(t, options) {
+function tabFixture(t, options, warn = assert.fail) {
   const { pool, views, tick } = poolFixture(t, options);
   const events = bus(), hooks = bus(), rpc = 'subagents:rpc:v1:';
   let request;
   events.on(rpc + 'request', req => { request = req; });
-  const watch = observe({ events, on: hooks.on }, pool, assert.fail);
+  const watch = observe({ events, on: hooks.on }, pool, warn);
   t.after(() => { watch.dispose(); pool.dispose(); });
   function reply(data) {
     const req = request;
@@ -268,6 +323,252 @@ function tabFixture(t, options) {
   }
   return { events, hooks, views, tick, reply };
 }
+
+function recoveryFixture(t, { viewers = true } = {}) {
+  const tick = clock(t), events = bus(), hooks = bus(), warnings = [], requests = [], streams = [], reads = [], rows = [];
+  const rpc = 'subagents:rpc:v1:';
+  events.on(rpc + 'request', request => requests.push(request));
+  const call = async (method, params) => {
+    const read = Promise.withResolvers();
+    reads.push({ method, params, ...read });
+    return read.promise;
+  };
+  call.subscribe = (filters, callbacks) => {
+    const stream = { ...callbacks, filters, stopped: false };
+    streams.push(stream);
+    return () => { stream.stopped = true; };
+  };
+  const host = { call, sessionManager: manager, workspaceId: 'w1', tabId: 'w1:t1', paneId: 'w1:p1', marker: () => '12:345' };
+  const pool = viewers ? { replace: map => rows.push(...map.values()) } : undefined;
+  const watch = observe({ events, on: hooks.on }, pool, msg => warnings.push(msg), host);
+  t.after(() => watch.dispose());
+  function reply(...jobs) {
+    tick(60);
+    const req = requests.at(-1);
+    events.emit(rpc + 'reply:' + req.requestId, { ...req, success: true, data: { asyncSnapshot: snapshot(...jobs) } });
+  }
+  return { host, watch, events, warnings, requests, streams, reads, rows, tick, reply };
+}
+
+function hostSnapshot() {
+  const pi = (suffix, value) => ({
+    workspace_id: 'w1', tab_id: `w1:t${suffix}`, pane_id: `w1:p${suffix}`, revision: 5,
+    terminal_id: suffix === 1 ? 'term_aa' : 'term_ab', agent: 'pi', agent_status: 'done',
+    agent_session: { agent: 'pi', source: 'herdr:pi', kind: 'id', value },
+  });
+  const panes = [pi(1, 'current'), pi(2, 'original-child')];
+  return { type: 'session_snapshot', snapshot: {
+    protocol: 22, version: '0.9.5', workspaces: [{ workspace_id: 'w1' }],
+    tabs: panes.map(({ workspace_id, tab_id }) => ({ workspace_id, tab_id })),
+    panes, agents: [structuredClone(panes[0]), { ...structuredClone(panes[1]), name: 'pi-child' }],
+  } };
+}
+
+test('an attached native Tab stays suppressed but reports uncertainty on a stale or replaced host identity', async t => {
+  const { streams, reads, watch, rows, reply, warnings } = recoveryFixture(t);
+  const native = job('native', { herdrTab: attached });
+  reply(native);
+  streams[0].ready();
+  reply(native);
+  reads.at(-1).resolve(hostSnapshot());
+  await flush();
+  assert.deepEqual(warnings, []);
+  for (const [reason, change] of Object.entries({
+    protocol: s => s.protocol++,
+    workspace: s => s.workspaces.splice(0),
+    tab: s => { s.tabs[1].workspace_id = 'moved'; },
+    duplicate: s => s.agents.push(s.agents[1]),
+    manager: s => s.agents.push({ ...s.agents[1], pane_id: 'w1:p3', terminal_id: 'term_cc', agent_session: null }),
+    conflict: s => s.agents.push({ ...s.agents[1], pane_id: 'w1:p3', terminal_id: 'term_cc', name: 'pi-conflict' }),
+    pane: s => { s.panes[1].pane_id = 'different'; },
+    terminal: s => { for (const list of [s.agents, s.panes]) list[1].terminal_id = 'replaced'; },
+    process: s => { for (const list of [s.agents, s.panes]) list[1].agent_session.value = 'private-replacement'; },
+    parent: s => { for (const list of [s.agents, s.panes]) list[0].agent_session.value = 'fork'; },
+    revision: s => { s.panes[1].revision--; },
+  })) {
+    const response = hostSnapshot();
+    change(response.snapshot);
+    watch.refresh(); reply(native);
+    reads.at(-1).resolve(response);
+    await flush();
+    assert.match(warnings.pop() ?? '', /待核对/, reason);
+  }
+  assert.deepEqual(rows, []);
+  assert.ok(reads.every(read => read.method === 'session.snapshot'));
+});
+
+test('a rejected host snapshot cannot pin a partial identity and poison the next sync', async t => {
+  const { streams, reads, reply, warnings, watch } = recoveryFixture(t);
+  const native = job('native', { herdrTab: attached });
+  reply(native); streams[0].ready(); reply(native);
+  const stale = hostSnapshot();
+  stale.snapshot.panes[0].terminal_id = stale.snapshot.agents[0].terminal_id = 'stale-parent';
+  stale.snapshot.agents.pop();
+  reads[0].resolve(stale); await flush();
+  assert.match(warnings.pop(), /待核对/);
+  watch.refresh(); reply(native);
+  reads[1].resolve(hostSnapshot()); await flush();
+  assert.deepEqual(warnings, []);
+});
+
+test('disabling viewers still reconciles native Tabs missed during reload', async t => {
+  const { streams, reads, reply, warnings } = recoveryFixture(t, { viewers: false });
+  const native = job('native', { herdrTab: attached });
+  reply(native, job('ordinary'));
+  streams[0].ready(); reply(native);
+  const changed = hostSnapshot();
+  changed.snapshot.agents[1].terminal_id = 'replaced';
+  reads[0].resolve(changed);
+  await flush();
+  assert.match(warnings.join(), /待核对/);
+});
+
+test('a replay from a different parent cannot reserve a Tab or end a local viewer', t => {
+  const { events, streams, rows, reply } = recoveryFixture(t);
+  events.emit('subagent:async-started', { id: 'a', sessionId: 'previous', herdrTab: attached });
+  reply(job('a'));
+  events.emit('subagent:async-complete', { runId: 'a', sessionId: 'previous', success: true });
+  assert.equal(streams.length, 0);
+  assert.deepEqual(rows.map(row => row.state), ['running']);
+});
+
+test('only relevant hints invalidate a pending host read; an obsolete occupant cannot become the new baseline', async t => {
+  const { streams, reads, requests, rows, reply, warnings, tick } = recoveryFixture(t);
+  const native = job('native', { herdrTab: attached });
+  reply(native);
+  const stream = streams[0];
+  stream.ready(); reply(native);
+  const moved = id => stream.event({ event: 'pane.moved', data: { previous_pane_id: id } });
+  moved('w1:p9'); tick(60);
+  assert.equal(requests.length, 2);
+  moved(attached.paneId); moved(attached.paneId);
+  const obsolete = hostSnapshot();
+  obsolete.snapshot.panes[1].agent_session.value = obsolete.snapshot.agents[1].agent_session.value = 'obsolete';
+  reads[0].resolve(obsolete);
+  await flush();
+  reply(native);
+  reads[1].resolve(hostSnapshot());
+  await flush();
+  assert.equal(requests.length, 3);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(rows, []);
+});
+
+test('a Pi detection during launch finds a missed attachment via status, never by adopting the event pane', async t => {
+  const { streams, reads, requests, reply, warnings, rows } = recoveryFixture(t);
+  const native = job('native', { herdrTab: launching });
+  reply(native); streams[0].ready(); reply(native);
+  reads[0].resolve(hostSnapshot()); await flush();
+  streams[0].event({ event: 'pane.agent_detected', data: { workspace_id: 'w1', pane_id: 'w1:p9', agent: 'pi' } });
+  reply(job('native', { herdrTab: attached }));
+  assert.equal(requests.length, 3);
+  reads[1].resolve(hostSnapshot()); await flush();
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(rows, []);
+});
+
+test('a foreground attachment supplied only at settlement is checked even without a background run', async t => {
+  const { events, streams, reads, reply, warnings, rows } = recoveryFixture(t);
+  const lifecycle = (status, herdrTab) => events.emit('task:subagent:lifecycle', { mode: 'foreground', id: 'fg', status, herdrTab });
+  lifecycle('started', launching);
+  streams[0].ready(); reply();
+  reads[0].resolve(hostSnapshot()); await flush();
+  lifecycle('completed', attached); reply();
+  assert.equal(reads.length, 2);
+  const changed = hostSnapshot();
+  changed.snapshot.agents[1].name = null;
+  reads[1].resolve(changed); await flush();
+  assert.match(warnings.join(), /待核对/);
+  assert.deepEqual(rows, []);
+});
+
+test('a full native snapshot dropping a run stops watching its old window without releasing its viewer reservation', async t => {
+  const { streams, reads, reply, watch, rows } = recoveryFixture(t);
+  const native = job('native', { herdrTab: attached });
+  reply(native); streams[0].ready(); reply(native);
+  reads[0].resolve(hostSnapshot()); await flush();
+  watch.refresh(); reply();
+  assert.equal(streams[0].stopped, true);
+  watch.refresh(); reply(job('native'));
+  assert.deepEqual(rows, []);
+  assert.equal(reads.length, 1);
+});
+
+test('a different Herdr service at the same socket cannot inherit a subscription or its outstanding read', async t => {
+  const { host, streams, reads, rows, reply, warnings, watch } = recoveryFixture(t);
+  const native = job('native', { herdrTab: attached });
+  reply(native);
+  streams[0].ready(); reply(native);
+  host.marker = () => '12:678';
+  reads[0].resolve(hostSnapshot());
+  await flush();
+  assert.match(warnings.join(), /服务.*待核对/);
+  streams[0].lost();
+  watch.refresh(); reply(native);
+  assert.equal(streams.length, 1);
+  assert.equal(reads.length, 1);
+  assert.deepEqual(rows, []);
+});
+
+test('a failed handshake waits for sync and a replay without placement does not lose the original Tab', async t => {
+  const { streams, reads, reply, warnings, watch, rows, tick } = recoveryFixture(t);
+  reply(job('native', { herdrTab: attached }));
+  streams[0].lost(); tick(5000);
+  assert.equal(streams.length, 1);
+  assert.match(warnings.pop(), /待核对/);
+  watch.refresh(); watch.refresh(); reply(job('native'));
+  assert.equal(streams.length, 2);
+  streams[1].ready(); reply(job('native'));
+  reads[0].resolve(hostSnapshot());
+  await flush();
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(rows, []);
+});
+
+test('a replacement stream which closes immediately after ACK does not create a reconnect loop', t => {
+  const { streams, watch, reply, tick } = recoveryFixture(t);
+  const native = job('native', { herdrTab: attached });
+  reply(native);
+  streams[0].ready(); streams[0].lost();
+  streams[1].ready(); streams[1].lost();
+  reply(native); tick(5000);
+  assert.equal(streams.length, 2);
+  watch.refresh(); reply(native);
+  assert.equal(streams.length, 3);
+});
+
+test('reload and repeated Herdr disconnects re-read native status and host snapshot without replaying work', async t => {
+  const { watch, streams, requests, reads, rows, tick, reply, warnings } = recoveryFixture(t);
+  const native = job('native', { herdrTab: attached });
+  reply(native); // No async-started event survived reload.
+  assert.equal(streams.length, 1);
+  assert.ok(streams[0].filters.some(filter => filter.type === 'pane.moved'));
+  for (let i = 0; i < 3; i++) {
+    const stream = streams[i];
+    stream.ready();
+    reply(native);
+    assert.equal(requests.length, i + 2);
+    assert.deepEqual(reads.map(read => read.method), Array(i + 1).fill('session.snapshot'));
+    if (i > 0) {
+      reads[i].resolve(hostSnapshot());
+      await flush();
+    }
+    if (i < 2) {
+      stream.lost(); stream.lost();
+      assert.equal(streams.length, i + 2);
+    }
+  }
+  reads[0].resolve({ type: 'invalid' });
+  await flush(); tick(5000);
+  assert.equal(warnings.filter(msg => !msg.includes('连接中断')).length, 0);
+  assert.deepEqual(requests.map(req => req.method), ['status', 'status', 'status', 'status']);
+  assert.deepEqual(rows, []);
+  watch.dispose();
+  assert.equal(streams[2].stopped, true);
+  streams[2].lost(); tick(5000);
+  assert.equal(streams.length, 3);
+  assert.equal(requests.length, 4);
+});
 
 test('foreground native Tab never opens a viewer, even on replay after completion', async t => {
   const { events, hooks, views } = tabFixture(t);
@@ -311,6 +612,24 @@ test('reload learns native Tabs from status and ignores subsequent unmarked repl
   reply({ ...snapshot(job('a'), job('b')), omitted: { runs: 1 } });
   await flush();
   assert.deepEqual(views.map(v => v.sent[0].agent), ['ordinary', 'unknown', 'incomplete']);
+});
+
+test('a delayed status snapshot cannot reopen a viewer after a newer native placement', async t => {
+  const warnings = [];
+  const { events, views, tick, reply } = tabFixture(t, {}, message => warnings.push(message));
+  tick(60);
+  reply({ ...snapshot(job('native', { herdrTab: attached })), generatedAt: 200 });
+  events.emit('subagents:rpc:v1:ready');
+  tick(60);
+  reply({ ...snapshot(job('obsolete')), generatedAt: 100 });
+  await flush();
+  assert.equal(views.length, 0);
+  assert.match(warnings.join(), /待核对/);
+  events.emit('subagent:jobs-changed');
+  tick(60);
+  reply({ ...snapshot(job('ordinary', { agent: 'fresh' })), generatedAt: 201 });
+  await flush();
+  assert.deepEqual(views.map(v => v.sent[0].agent), ['fresh']);
 });
 
 test('a native run with a nested child suppresses its self-step but not the child', async t => {

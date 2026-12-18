@@ -62,7 +62,7 @@ pi list
 
 ## 设置
 
-在启动 Pi 前设置环境变量，改动需重启该 Pi。示例：`$env:PI_HERDR_MAX_PANES = '0'` 只保留状态同步；`Remove-Item Env:PI_HERDR_MAX_PANES` 恢复默认。分屏数量限制不影响实际子任务并发。
+在启动 Pi 前设置环境变量，改动需重启该 Pi。示例：`$env:PI_HERDR_MAX_PANES = '0'` 关闭观察分屏，保留状态同步和原生窗口核对；`Remove-Item Env:PI_HERDR_MAX_PANES` 恢复默认。分屏数量限制不影响实际子任务并发。
 
 | 环境变量 | 默认 | 说明 |
 | --- | ---: | --- |
@@ -80,14 +80,16 @@ pi list
 
 - 仅在 Herdr 的 Pi 根 TUI 生效，跳过 RPC、print、JSON 和被标记为子进程的运行器。`ui_prompt_*` / `herdr:blocked` 优先，其次是主代理活动、上下文压缩或 `herdr:busy`，最后才是空闲。压缩成功、取消或失败时只释放压缩信号，不影响仍在运行的任务。状态依赖 pi-subagents 成对发送信号；防抖时间不是主代理一定会再醒来的保证。此包不拦截其他扩展或系统自己的通知。
 - 异步进度通过 `subagents:rpc:v1:request` 的只读 `status` 和任务变化事件更新，前台单任务通过 `task:subagent:lifecycle` 和工具进度事件更新。不为排队任务或工作流协调器额外开窗。只显示可用的名称、工具、计数、时间和最近进度，不等于完整转录；详情用 `/subagents-fleet`。
-- 当原生 pi-subagents 在前台生命周期、`subagent:async-started` 或 RPC v1 任务快照中报告 `herdrTab` 正在启动（`launching`）或已附着（`attached`）时，不为同一运行另开观察分屏。重载后通过异步快照重新识别。该记录只用于显示去重，不授权向原生 Tab 输入或关闭它；未报告原生 Tab 的任务仍按原规则观察。
+- 当原生 pi-subagents 在前台生命周期、`subagent:async-started` 或 RPC v1 任务快照中报告 `herdrTab` 正在启动（`launching`）或已附着（`attached`）时，不为同一运行另开观察分屏。重载后通过异步快照重新识别。未报告原生 Tab 的任务仍按原规则观察。
+- 在 Windows Herdr 0.9.5（协议 22）中，发现原生 Tab 后订阅窗口事件。订阅确认、相关窗口变化或 `/herdr-subagents sync` 会触发只读核对：先读原生 `status`，再对照 `session.snapshot` 中父子窗口的 Workspace、Tab、Pane、终端及 Pi 会话。断线时尝试重订阅；若握手失败或重连后再次中断，等待新的任务更新或手动 `sync`，不会轮询。
+- 服务标记变化、快照失效或身份冲突时提示“待核对”，不重派任务、不为该运行补开分屏。`herdrTab` 只提供显示去重和位置线索；首次看到窗口不能证明其中的进程属于原运行。窗口事件和状态不代表任务结果，也不授权输入或关闭原生 Tab。运行、子会话、请求轮次和未处理结果由原生 pi-subagents 核实。
 - 观察器使用本机命名管道或 Unix socket，不上传数据。不会把任务原文、工具参数或会话文件作为命令传入。但名称和进度来自子任务，可能含敏感内容，分享屏幕前请留意。和其他 Pi 扩展一样，仅在信任的本机环境运行。
 - 只向本包新建并再次确认身份的分屏发送固定启动命令。窗口自己核对 pane、terminal、tab、workspace 和进程后才申请关闭。Herdr 0.9.0 在 Windows 上可能仅报告外层 Shell，此时还需要本次生成的可见随机标记，并再次核对 Shell 和窗口。检查失败、窗口被移动或被其他 Agent 接管时，宁可保留窗口也不强关。若启动失败请检查新分屏的 `node --version`，必要时手动关闭空窗口。
 - 窗口放大、空间不足、进度接口不可用时可能无法分屏；状态同步与分屏相互独立。退出、重载、切换会话时通知观察器退出；子任务的存续由 pi-subagents 自身决定。
 
 ## 测试
 
-`npm test` 使用 Node 内置测试器，不要求运行 Herdr 或调用模型。
+`npm test` 使用 Node 内置测试器，不要求运行 Herdr 或调用模型。重连回归使用本地模拟服务及合成的 Pi 事件和快照，不代表真实委派或断线恢复验收。
 
 `checks/herdr.js` 是可选的 Windows 集成测试，需在 Herdr 终端的包根目录执行。以下为 Pi 1.10.0 默认托管安装路径，其他安装需调整。测试会创建唯一命名的临时 Herdr 会话和隔离 Pi 目录，启动离线 Pi TUI，结束后清理自己创建的会话；不修改用户配置。仅测试代码依赖指定版本的内部模块路径。
 
