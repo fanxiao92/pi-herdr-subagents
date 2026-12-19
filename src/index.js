@@ -4,6 +4,7 @@ import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { client, reporter } from './herdr.js';
 import { lifecycle } from './status.js';
 import { observe } from './jobs.js';
+import { serverMarker } from './recovery.js';
 import { openPane, panePool } from './panes.js';
 
 function option(name, fallback, max, warn) {
@@ -20,7 +21,8 @@ export default function herdrSubagents(pi) {
   if (env.HERDR_ENV !== '1' || !pane || !env.HERDR_SOCKET_PATH || env.PI_HERDR_VIEW ||
       env.PI_SUBAGENT_CHILD === '1' || env.PI_SUBAGENT_RUNNER_PID) return;
 
-  const call = client(env.HERDR_SOCKET_PATH);
+  const { HERDR_SOCKET_PATH: socket, HERDR_SESSION: session } = env;
+  const call = client(socket);
   let ui, output, pool, jobs, closed = false;
   const warnings = new Set();
   function warn(message) {
@@ -48,7 +50,13 @@ export default function herdrSubagents(pi) {
       pool = panePool((peers, signal, exit) => openPane(call, pane, peers, signal, exit, warn), {
         limit, keepFailed: option('KEEP_FAILED', 0, 1, warn) === 1, closeMs: option('CLOSE_MS', 1200, 60000, warn),
       }, warn);
-      jobs = observe(pi, pool, warn);
+    }
+    if (pool || process.platform === 'win32') {
+      jobs = observe(pi, pool, warn, {
+        sessionManager: ctx.sessionManager, call: process.platform === 'win32' ? call : undefined,
+        workspaceId: env.HERDR_WORKSPACE_ID, tabId: env.HERDR_TAB_ID, paneId: pane,
+        marker: () => serverMarker(socket, session),
+      });
     }
   });
   pi.on('agent_start', (_, ctx) => {
