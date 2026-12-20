@@ -7,21 +7,24 @@ export function endpoint(name, platform = process.platform) {
   return platform === 'win32' && !name.startsWith(prefix) ? prefix + name : name;
 }
 
-// One JSON line per connection. Never retry a split or keyboard input: a lost
+// One request per connection. Never retry a split or keyboard input: a lost
 // reply does not mean the server failed to perform the operation.
 export function client(name, timeout = 3000) {
   const address = endpoint(name);
-  return (method, params) => new Promise((resolve, reject) => {
+  function connect(method, params, resolve, reject, onEvent) {
     const id = `pi-view:${randomUUID()}`;
     const socket = createConnection(address);
     let response = '';
-    let done = false;
+    let done = false, streaming = false;
     const timer = setTimeout(() => finish('timeout'), timeout);
-    function finish(error, result) {
-      if (done) return;
+    function stop() {
       done = true;
       clearTimeout(timer);
       socket.destroy();
+    }
+    function finish(error, result) {
+      if (done) return;
+      stop();
       if (error) reject(new Error(`${method}: ${error}`));
       else resolve(result);
     }
@@ -31,16 +34,33 @@ export function client(name, timeout = 3000) {
     socket.once('connect', () => socket.write(JSON.stringify({ id, method, params }) + '\n'));
     socket.on('data', chunk => {
       response += chunk;
-      if (response.length > 256 * 1024) return finish('oversized reply');
-      const end = response.indexOf('\n');
-      if (end < 0) return;
-      try {
-        const reply = JSON.parse(response.slice(0, end));
-        if (reply.id !== id || reply.error || !reply.result) return finish('request rejected');
-        finish(null, reply.result);
-      } catch { finish('invalid reply'); }
+      while (!done) {
+        const end = response.indexOf('\n');
+        if ((end < 0 ? response.length : end) > 256 * 1024) return finish('oversized reply');
+        if (end < 0) return;
+        let reply;
+        try { reply = JSON.parse(response.slice(0, end)); }
+        catch { return finish('invalid reply'); }
+        response = response.slice(end + 1);
+        if (streaming) {
+          if (reply?.error || !reply?.event || !reply.data) return finish('invalid event');
+          onEvent(reply);
+          continue;
+        }
+        if (reply?.id !== id || reply.error || !reply.result) return finish('request rejected');
+        if (!onEvent) return finish(null, reply.result);
+        if (reply.result.type !== 'subscription_started') return finish('invalid acknowledgement');
+        clearTimeout(timer);
+        streaming = true;
+        resolve();
+      }
     });
-  });
+    return stop;
+  }
+  const call = (method, params) => new Promise((resolve, reject) => connect(method, params, resolve, reject));
+  call.subscribe = (subscriptions, { ready, event, lost }) =>
+    connect('events.subscribe', { subscriptions }, ready, lost, event);
+  return call;
 }
 
 // Herdr compares session references by kind AND value. In particular the v8
